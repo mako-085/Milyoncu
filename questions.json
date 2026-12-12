@@ -1,0 +1,26 @@
+[
+  {
+    "level": "1-ci Sual — 1 Xal",
+    "question": "Azərbaycanın paytaxtı hansı şəhərdir?",
+    "options": {
+      "A": "Gəncə",
+      "B": "Bakı",
+      "C": "Şəki",
+      "D": "Lənkəran"
+    },
+    "correct": "B",
+    "fifty_fifty_remove": ["A", "D"]
+  },
+  {
+    "level": "2-ci Sual — 1 Xal",
+    "question": "Bir sutkada neçə saat var?",
+    "options": {
+      "A": "12",
+      "B": "20",
+      "C": "24",
+      "D": "36"
+    },
+    "correct": "C",
+    "fifty_fifty_remove": ["A", "B"]
+  }
+]
