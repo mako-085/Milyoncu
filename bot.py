@@ -6,9 +6,8 @@ import os
 import threading
 import time
 from flask import Flask, jsonify, send_from_directory
-from flask_cors import CORS
 from PIL import Image, ImageDraw, ImageFont
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.ext import (
     Application,
@@ -20,7 +19,24 @@ from telegram.ext import (
 
 SCORES_FILE = "scores.json"
 STATS_FILE = "stats.json"
+QUESTIONS_FILE = "questions.json"
 QUESTION_TIME_LIMIT = 30  # saniyə
+
+DEFAULT_QUESTIONS = [
+    {
+        "level": "1-ci Sual — 1 Xal",
+        "question": "Azərbaycanın paytaxtı hansı şəhərdir?",
+        "options": {
+            "A": "Gəncə",
+            "B": "Bakı",
+            "C": "Şəki",
+            "D": "Lənkəran",
+        },
+        "correct": "B",
+        "fifty_fifty_remove": ["A", "D"],
+    }
+]
+
 
 # --- JSON Yaddaş Köməkçiləri ---
 def load_json(path: str, default):
@@ -36,6 +52,13 @@ def load_json(path: str, default):
 def save_json(path: str, data) -> None:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def get_questions() -> list[dict]:
+    data = load_json(QUESTIONS_FILE, DEFAULT_QUESTIONS)
+    if isinstance(data, list) and len(data) > 0:
+        return data
+    return DEFAULT_QUESTIONS
 
 
 def add_user_score(user_id: int, name: str, delta: int = 1) -> int:
@@ -115,14 +138,17 @@ def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> li
     return lines
 
 
-def generate_question_image(q_index: int, question_data: dict, removed_options: list[str] | None = None, seconds_left: int = 30) -> io.BytesIO:
+def generate_question_image(
+    question_data: dict,
+    removed_options: list[str] | None = None,
+    seconds_left: int = 30,
+) -> io.BytesIO:
     removed = set(removed_options or [])
     width, height = 1080, 680
 
     img = Image.new("RGB", (width, height), "#070b24")
     draw = ImageDraw.Draw(img)
 
-    # Arxa fon qradiant effekti (konsentrik zolaqlar)
     for r in range(620, 40, -28):
         shade = max(7, min(35, 10 + (620 - r) // 25))
         draw.ellipse(
@@ -131,7 +157,6 @@ def generate_question_image(q_index: int, question_data: dict, removed_options: 
             width=2,
         )
 
-    # Xarici qızılı çərçivə
     draw.rounded_rectangle([24, 24, width - 24, height - 24], radius=28, outline="#eab308", width=4)
 
     font_badge = _load_font(26, bold=True)
@@ -139,8 +164,7 @@ def generate_question_image(q_index: int, question_data: dict, removed_options: 
     font_q = _load_font(34, bold=True)
     font_opt = _load_font(26, bold=True)
 
-    # Üst səviyyə və Timer pill-ləri
-    level_label = f"MİLYONÇU  |  {question_data['level']}"
+    level_label = f"MİLYONÇU  |  {question_data.get('level', 'Sual')}"
     draw.rounded_rectangle([60, 52, 690, 106], radius=24, fill="#16235c", outline="#facc15", width=2)
     draw.text((84, 63), level_label, fill="#fde047", font=font_badge)
 
@@ -148,7 +172,6 @@ def generate_question_image(q_index: int, question_data: dict, removed_options: 
     draw.rounded_rectangle([770, 52, 1020, 106], radius=24, fill="#111827", outline=timer_color, width=2)
     draw.text((802, 63), f"Vaxt: {max(0, seconds_left)}s", fill=timer_color, font=font_timer)
 
-    # Sual bloku
     draw.rounded_rectangle([60, 132, width - 60, 315], radius=24, fill="#0f173d", outline="#38bdf8", width=3)
     q_lines = _wrap_text(draw, question_data["question"], font_q, width - 160)[:3]
     y_q = 156 if len(q_lines) <= 2 else 148
@@ -158,7 +181,6 @@ def generate_question_image(q_index: int, question_data: dict, removed_options: 
         draw.text(((width - w) // 2, y_q), line, fill="#ffffff", font=font_q)
         y_q += 46
 
-    # 4 Variant (2x2 grid)
     coords = [
         (60, 345, 522, 465),
         (558, 345, 1020, 465),
@@ -174,7 +196,8 @@ def generate_question_image(q_index: int, question_data: dict, removed_options: 
         text_col = "#6b7280" if is_removed else "#f8fafc"
 
         draw.rounded_rectangle([x1, y1, x2, y2], radius=20, fill=fill_col, outline=border_col, width=2)
-        opt_text = f"{key}:  {'---' if is_removed else question_data['options'][key]}"
+        opt_val = question_data["options"].get(key, "")
+        opt_text = f"{key}:  {'---' if is_removed else opt_val}"
         wrapped = _wrap_text(draw, opt_text, font_opt, (x2 - x1) - 36)[:2]
         ty = y1 + (22 if len(wrapped) == 2 else 40)
         for wline in wrapped:
@@ -189,7 +212,14 @@ def generate_question_image(q_index: int, question_data: dict, removed_options: 
 
 # --- Flask Veb Server + API ---
 web_app = Flask(__name__, static_folder=".")
-CORS(web_app)
+
+
+@web_app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return response
 
 
 @web_app.get("/")
@@ -220,33 +250,6 @@ REQUIRED_PERMS = {
     "can_pin_messages": "Mesajları sabitləmək",
     "can_invite_users": "İstifadəçi dəvət etmək",
 }
-
-QUESTIONS = [
-    {
-        "level": "1-ci Sual — 1 Xal",
-        "question": "Azərbaycanın paytaxtı hansı şəhərdir?",
-        "options": {
-            "A": "Gəncə",
-            "B": "Bakı",
-            "C": "Şəki",
-            "D": "Lənkəran",
-        },
-        "correct": "B",
-        "fifty_fifty_remove": ["A", "D"],
-    },
-    {
-        "level": "2-ci Sual — 1 Xal",
-        "question": "Bir sutkada neçə saat var?",
-        "options": {
-            "A": "12",
-            "B": "20",
-            "C": "24",
-            "D": "36",
-        },
-        "correct": "C",
-        "fifty_fifty_remove": ["A", "B"],
-    },
-]
 
 
 def format_permissions_list(missing_keys: set[str] | None = None) -> str:
@@ -310,11 +313,10 @@ async def get_missing_permissions(context: ContextTypes.DEFAULT_TYPE, chat_id: i
     return True, missing
 
 
-def build_question_caption(q_index: int, seconds_left: int, extra_header: str = "") -> str:
-    q = QUESTIONS[q_index]
+def build_question_caption(q: dict, seconds_left: int, extra_header: str = "") -> str:
     header = f"{extra_header}\n\n" if extra_header else ""
     return (
-        f"{header}🎯 <b>{html.escape(q['level'])}</b>  |  ⏱ <b>{max(0, seconds_left)}s</b>\n"
+        f"{header}🎯 <b>{html.escape(q.get('level', 'Sual'))}</b>  |  ⏱ <b>{max(0, seconds_left)}s</b>\n"
         f"Variantı seçin və ya <b>50/50</b> jokerindən istifadə edin:"
     )
 
@@ -349,22 +351,24 @@ def cancel_active_timer(chat_data: dict) -> None:
 async def question_timer_watcher(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
+    chat_data: dict,
     message_id: int,
     round_id: int,
     q_index: int,
 ) -> None:
     try:
         await asyncio.sleep(QUESTION_TIME_LIMIT)
-        chat_data = context.application.chat_data.get(chat_id, {})
         active = chat_data.get("active_question")
         if not active or active.get("round_id") != round_id or active.get("q_index") != q_index:
             return
 
         chat_data["active_question"] = None
-        q = QUESTIONS[q_index]
+        questions = get_questions()
+        q = questions[q_index]
+        correct_key = q["correct"]
         timeout_text = (
             f"⏰ <b>Vaxt bitdi (30 saniyə)!</b>\n\n"
-            f"Doğru cavab: <b>{q['correct']}) {html.escape(q['options'][q['correct']])}</b>\n"
+            f"Doğru cavab: <b>{correct_key}) {html.escape(q['options'][correct_key])}</b>\n"
             "Oyun dayandı."
         )
         try:
@@ -389,12 +393,14 @@ async def question_timer_watcher(
 async def send_question_card(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
+    chat_data: dict,
     q_index: int,
     extra_header: str = "",
 ) -> None:
-    chat_data = context.application.chat_data.setdefault(chat_id, {})
     cancel_active_timer(chat_data)
 
+    questions = get_questions()
+    q = questions[q_index]
     round_id = int(chat_data.get("round_id", 1))
     removed = chat_data.get("removed_5050", {}).get(q_index, [])
     deadline = time.monotonic() + QUESTION_TIME_LIMIT
@@ -406,21 +412,20 @@ async def send_question_card(
     }
 
     img_buffer = generate_question_image(
-        q_index=q_index,
-        question_data=QUESTIONS[q_index],
+        question_data=q,
         removed_options=removed,
         seconds_left=QUESTION_TIME_LIMIT,
     )
     sent = await context.bot.send_photo(
         chat_id=chat_id,
         photo=img_buffer,
-        caption=build_question_caption(q_index, QUESTION_TIME_LIMIT, extra_header=extra_header),
+        caption=build_question_caption(q, QUESTION_TIME_LIMIT, extra_header=extra_header),
         parse_mode=ParseMode.HTML,
         reply_markup=build_question_keyboard(q_index, removed_options=removed),
     )
 
     task = asyncio.create_task(
-        question_timer_watcher(context, chat_id, sent.message_id, round_id, q_index)
+        question_timer_watcher(context, chat_id, chat_data, sent.message_id, round_id, q_index)
     )
     chat_data["timer_task"] = task
 
@@ -529,7 +534,7 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     data = query.data
     chat_id = query.message.chat.id
-    chat_data = context.application.chat_data.setdefault(chat_id, {})
+    chat_data = context.chat_data if context.chat_data is not None else {}
 
     if data == "perms:check":
         is_admin, missing = await get_missing_permissions(context, chat_id)
@@ -570,11 +575,15 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         except Exception:
             pass
 
-        await send_question_card(context, chat_id, q_index=0)
+        await send_question_card(context, chat_id, chat_data, q_index=0)
         return
 
     if data.startswith("joker:5050:"):
         q_index = int(data.split(":")[2])
+        questions = get_questions()
+        if q_index >= len(questions):
+            return
+
         active = chat_data.get("active_question")
         if not active or active.get("q_index") != q_index or time.monotonic() > active.get("deadline", 0):
             await query.answer("Bu sualın vaxtı bitib və ya artıq bağlanıb.", show_alert=True)
@@ -585,22 +594,21 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await query.answer("Bu sualda 50/50 artıq istifadə olunub.", show_alert=True)
             return
 
-        removed = QUESTIONS[q_index]["fifty_fifty_remove"]
+        q = questions[q_index]
+        removed = list(q.get("fifty_fifty_remove", []))
         removed_map[q_index] = removed
         seconds_left = max(1, int(active["deadline"] - time.monotonic()))
 
         new_img = generate_question_image(
-            q_index=q_index,
-            question_data=QUESTIONS[q_index],
+            question_data=q,
             removed_options=removed,
             seconds_left=seconds_left,
         )
-        from telegram import InputMediaPhoto
         await query.answer("50/50 jokeri aktivləşdi!")
         await query.edit_message_media(
             media=InputMediaPhoto(
                 media=new_img,
-                caption=build_question_caption(q_index, seconds_left),
+                caption=build_question_caption(q, seconds_left),
                 parse_mode=ParseMode.HTML,
             ),
             reply_markup=build_question_keyboard(q_index, removed_options=removed),
@@ -610,8 +618,11 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if data.startswith("ans:"):
         _, q_idx_str, chosen = data.split(":")
         q_index = int(q_idx_str)
-        active = chat_data.get("active_question")
+        questions = get_questions()
+        if q_index >= len(questions):
+            return
 
+        active = chat_data.get("active_question")
         if not active or active.get("q_index") != q_index or time.monotonic() > active.get("deadline", 0):
             await query.answer("Vaxt bitib (30s) və ya bu sual artıq cavablanıb!", show_alert=True)
             return
@@ -624,7 +635,7 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         cancel_active_timer(chat_data)
         chat_data["active_question"] = None
 
-        q = QUESTIONS[q_index]
+        q = questions[q_index]
         raw_name = query.from_user.first_name or "Oyunçu"
         player = html.escape(raw_name)
 
@@ -633,9 +644,9 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await query.answer("Doğru cavab! +1 xal ✅")
 
             next_index = q_index + 1
-            header = f"✅ <b>{player}</b> doğru cavab verdi (<b>{chosen}</b>) ve <b>+1 xal</b> qazandı (Cəmi: <b>{new_total}</b>)!"
-            if next_index < len(QUESTIONS):
-                await send_question_card(context, chat_id, q_index=next_index, extra_header=header)
+            header = f"✅ <b>{player}</b> doğru cavab verdi (<b>{chosen}</b>) və <b>+1 xal</b> qazandı (Cəmi: <b>{new_total}</b>)!"
+            if next_index < len(questions):
+                await send_question_card(context, chat_id, chat_data, q_index=next_index, extra_header=header)
             else:
                 await context.bot.send_message(
                     chat_id=chat_id,
@@ -678,7 +689,7 @@ def main() -> None:
     app.add_handler(ChatMemberHandler(on_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(on_callback_query))
 
-    print("Milyonçu botu (şəkilli + 30s timer + xal + /top + statistika API) işə düşdü...")
+    print("Milyonçu botu işə düşdü...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
