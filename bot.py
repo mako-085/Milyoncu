@@ -1,10 +1,12 @@
 import asyncio
+import base64
 import html
 import io
 import json
 import os
 import threading
 import time
+from urllib import error, request
 from flask import Flask, jsonify, send_from_directory
 from PIL import Image, ImageDraw, ImageFont
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
@@ -17,9 +19,8 @@ from telegram.ext import (
     ContextTypes,
 )
 
-SCORES_FILE = "scores.json"
-STATS_FILE = "stats.json"
 QUESTIONS_FILE = "questions.json"
+LOCAL_STORE_FILE = "data_store.json"
 QUESTION_TIME_LIMIT = 30  # saniyə
 
 DEFAULT_QUESTIONS = [
@@ -37,68 +38,240 @@ DEFAULT_QUESTIONS = [
     }
 ]
 
+DEFAULT_STORE = {
+    "started_users": [],
+    "groups": [],
+    "scores": {},
+}
 
-# --- JSON Yaddaş Köməkçiləri ---
-def load_json(path: str, default):
-    if not os.path.exists(path):
-        return default
+_STORE_LOCK = threading.Lock()
+_GITHUB_SHA: str | None = None
+
+
+# --- GitHub + Lokal Qalıcı Yaddaş ---
+def _github_config() -> tuple[str, str, str, str] | None:
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    repo = os.environ.get("GITHUB_REPO", "").strip()
+    path = os.environ.get("GITHUB_DATA_FILE", LOCAL_STORE_FILE).strip() or LOCAL_STORE_FILE
+    branch = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
+    if not token or not repo:
+        return None
+    return token, repo, path, branch
+
+
+def _load_local_store() -> dict:
+    if not os.path.exists(LOCAL_STORE_FILE):
+        return json.loads(json.dumps(DEFAULT_STORE))
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        with open(LOCAL_STORE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return {
+            "started_users": list(dict.fromkeys(int(x) for x in data.get("started_users", []))),
+            "groups": list(dict.fromkeys(int(x) for x in data.get("groups", []))),
+            "scores": dict(data.get("scores", {})),
+        }
     except Exception:
-        return default
+        return json.loads(json.dumps(DEFAULT_STORE))
 
 
-def save_json(path: str, data) -> None:
-    with open(path, "w", encoding="utf-8") as f:
+def _save_local_store(data: dict) -> None:
+    with open(LOCAL_STORE_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def get_questions() -> list[dict]:
-    data = load_json(QUESTIONS_FILE, DEFAULT_QUESTIONS)
-    if isinstance(data, list) and len(data) > 0:
-        return data
+def load_store() -> dict:
+    global _GITHUB_SHA
+    cfg = _github_config()
+    if not cfg:
+        return _load_local_store()
+
+    token, repo, path, branch = cfg
+    url = f"https://api.github.com/repos/{repo}/contents/{path}?ref={branch}"
+    req = request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "MilyoncuBot/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            _GITHUB_SHA = payload.get("sha")
+            raw_b64 = payload.get("content", "").replace("\n", "")
+            decoded = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+            store = {
+                "started_users": list(dict.fromkeys(int(x) for x in decoded.get("started_users", []))),
+                "groups": list(dict.fromkeys(int(x) for x in decoded.get("groups", []))),
+                "scores": dict(decoded.get("scores", {})),
+            }
+            _save_local_store(store)
+            return store
+    except error.HTTPError as e:
+        if e.code == 404:
+            _GITHUB_SHA = None
+            return _load_local_store()
+        return _load_local_store()
+    except Exception:
+        return _load_local_store()
+
+
+def save_store(data: dict) -> None:
+    global _GITHUB_SHA
+    clean = {
+        "started_users": list(dict.fromkeys(int(x) for x in data.get("started_users", []))),
+        "groups": list(dict.fromkeys(int(x) for x in data.get("groups", []))),
+        "scores": dict(data.get("scores", {})),
+    }
+    _save_local_store(clean)
+
+    cfg = _github_config()
+    if not cfg:
+        return
+
+    token, repo, path, branch = cfg
+    url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    encoded = base64.b64encode(
+        json.dumps(clean, ensure_ascii=False, indent=2).encode("utf-8")
+    ).decode("utf-8")
+
+    body = {
+        "message": "Update bot stats and scores",
+        "content": encoded,
+        "branch": branch,
+    }
+    if _GITHUB_SHA:
+        body["sha"] = _GITHUB_SHA
+
+    req = request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "MilyoncuBot/1.0",
+        },
+        method="PUT",
+    )
+    try:
+        with request.urlopen(req, timeout=10) as resp:
+            res_payload = json.loads(resp.read().decode("utf-8"))
+            new_sha = res_payload.get("content", {}).get("sha")
+            if new_sha:
+                _GITHUB_SHA = new_sha
+    except error.HTTPError as e:
+        # Əgər SHA köhnəlibsə, son SHA-nı oxuyub bir də cəhd edirik
+        if e.code in (409, 422):
+            try:
+                get_req = request.Request(
+                    f"{url}?ref={branch}",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/vnd.github+json",
+                        "User-Agent": "MilyoncuBot/1.0",
+                    },
+                    method="GET",
+                )
+                with request.urlopen(get_req, timeout=10) as g_resp:
+                    g_data = json.loads(g_resp.read().decode("utf-8"))
+                    _GITHUB_SHA = g_data.get("sha")
+                if _GITHUB_SHA:
+                    body["sha"] = _GITHUB_SHA
+                    retry_req = request.Request(
+                        url,
+                        data=json.dumps(body).encode("utf-8"),
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Accept": "application/vnd.github+json",
+                            "Content-Type": "application/json",
+                            "User-Agent": "MilyoncuBot/1.0",
+                        },
+                        method="PUT",
+                    )
+                    with request.urlopen(retry_req, timeout=10) as r_resp:
+                        r_data = json.loads(r_resp.read().decode("utf-8"))
+                        _GITHUB_SHA = r_data.get("content", {}).get("sha") or _GITHUB_SHA
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def load_questions_file() -> list[dict]:
+    if not os.path.exists(QUESTIONS_FILE):
+        return DEFAULT_QUESTIONS
+    try:
+        with open(QUESTIONS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list) and len(data) > 0:
+            return data
+    except Exception:
+        pass
     return DEFAULT_QUESTIONS
 
 
 def add_user_score(user_id: int, name: str, delta: int = 1) -> int:
-    scores = load_json(SCORES_FILE, {})
-    key = str(user_id)
-    entry = scores.get(key, {"name": name, "score": 0})
-    entry["name"] = name or entry.get("name", "Oyunçu")
-    entry["score"] = int(entry.get("score", 0)) + delta
-    scores[key] = entry
-    save_json(SCORES_FILE, scores)
-    return entry["score"]
+    with _STORE_LOCK:
+        store = load_store()
+        scores = store["scores"]
+        key = str(user_id)
+        entry = scores.get(key, {"name": name, "score": 0})
+        entry["name"] = name or entry.get("name", "Oyunçu")
+        entry["score"] = int(entry.get("score", 0)) + delta
+        scores[key] = entry
+        save_store(store)
+        return entry["score"]
 
 
-def record_start_user(user_id: int) -> None:
-    stats = load_json(STATS_FILE, {"started_users": [], "groups": []})
-    users = set(stats.get("started_users", []))
-    users.add(user_id)
-    stats["started_users"] = list(users)
-    save_json(STATS_FILE, stats)
+def get_all_scores() -> dict:
+    with _STORE_LOCK:
+        store = load_store()
+        return dict(store.get("scores", {}))
+
+
+def record_start_user(user_id: int) -> bool:
+    """Yeni istifadəçidirsə qeyd edir və True qaytarır; əvvəldən varsa saymır və False qaytarır."""
+    with _STORE_LOCK:
+        store = load_store()
+        users = set(int(x) for x in store.get("started_users", []))
+        if user_id in users:
+            return False
+        users.add(user_id)
+        store["started_users"] = list(users)
+        save_store(store)
+        return True
 
 
 def record_group_chat(chat_id: int, active: bool = True) -> None:
-    stats = load_json(STATS_FILE, {"started_users": [], "groups": []})
-    groups = set(stats.get("groups", []))
-    if active:
-        groups.add(chat_id)
-    else:
-        groups.discard(chat_id)
-    stats["groups"] = list(groups)
-    save_json(STATS_FILE, stats)
+    """Eyni qrupu təkrar saymır; aktiv qruplar siyahısını yeniləyir."""
+    with _STORE_LOCK:
+        store = load_store()
+        groups = set(int(x) for x in store.get("groups", []))
+        changed = False
+        if active and chat_id not in groups:
+            groups.add(chat_id)
+            changed = True
+        elif not active and chat_id in groups:
+            groups.discard(chat_id)
+            changed = True
+
+        if changed:
+            store["groups"] = list(groups)
+            save_store(store)
 
 
 def get_public_stats() -> dict:
-    stats = load_json(STATS_FILE, {"started_users": [], "groups": []})
-    scores = load_json(SCORES_FILE, {})
+    with _STORE_LOCK:
+        store = load_store()
+    scores = store.get("scores", {})
     total_points = sum(int(v.get("score", 0)) for v in scores.values())
     return {
         "bot_name": "Milyonçu Bot",
-        "groups_count": len(stats.get("groups", [])),
-        "started_users_count": len(stats.get("started_users", [])),
+        "groups_count": len(store.get("groups", [])),
+        "started_users_count": len(store.get("started_users", [])),
         "players_with_score": len(scores),
         "total_points_earned": total_points,
         "updated_at": int(time.time()),
@@ -363,7 +536,7 @@ async def question_timer_watcher(
             return
 
         chat_data["active_question"] = None
-        questions = get_questions()
+        questions = load_questions_file()
         q = questions[q_index]
         correct_key = q["correct"]
         timeout_text = (
@@ -399,7 +572,7 @@ async def send_question_card(
 ) -> None:
     cancel_active_timer(chat_data)
 
-    questions = get_questions()
+    questions = load_questions_file()
     q = questions[q_index]
     round_id = int(chat_data.get("round_id", 1))
     removed = chat_data.get("removed_5050", {}).get(q_index, [])
@@ -475,7 +648,7 @@ async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not update.message:
         return
 
-    scores = load_json(SCORES_FILE, {})
+    scores = get_all_scores()
     if not scores:
         await update.message.reply_text("🏆 Hələ heç kimin xalı yoxdur. Oyuna başla və ilk xalı sən qazan!")
         return
@@ -580,7 +753,7 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     if data.startswith("joker:5050:"):
         q_index = int(data.split(":")[2])
-        questions = get_questions()
+        questions = load_questions_file()
         if q_index >= len(questions):
             return
 
@@ -618,7 +791,7 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if data.startswith("ans:"):
         _, q_idx_str, chosen = data.split(":")
         q_index = int(q_idx_str)
-        questions = get_questions()
+        questions = load_questions_file()
         if q_index >= len(questions):
             return
 
@@ -681,6 +854,10 @@ def main() -> None:
     if not token:
         raise RuntimeError("BOT_TOKEN mühit dəyişəni tapılmadı!")
 
+    # İlk açılışda GitHub-dakı saxlanmış məlumatları oxuyub lokal kəşə yazırıq
+    with _STORE_LOCK:
+        load_store()
+
     threading.Thread(target=run_web_server, daemon=True).start()
 
     app = Application.builder().token(token).build()
@@ -689,7 +866,7 @@ def main() -> None:
     app.add_handler(ChatMemberHandler(on_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(on_callback_query))
 
-    print("Milyonçu botu işə düşdü...")
+    print("Milyonçu botu (qalıcı statistika + təkrar saymama + /top) işə düşdü...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
