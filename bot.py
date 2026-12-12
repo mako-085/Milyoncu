@@ -1,7 +1,13 @@
+import asyncio
 import html
+import io
+import json
 import os
 import threading
-from flask import Flask
+import time
+from flask import Flask, jsonify, send_from_directory
+from flask_cors import CORS
+from PIL import Image, ImageDraw, ImageFont
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.ext import (
@@ -12,14 +18,195 @@ from telegram.ext import (
     ContextTypes,
 )
 
-# --- Sadə HTTP Server (Render Web Service üçün) ---
-web_app = Flask(__name__)
+SCORES_FILE = "scores.json"
+STATS_FILE = "stats.json"
+QUESTION_TIME_LIMIT = 30  # saniyə
+
+# --- JSON Yaddaş Köməkçiləri ---
+def load_json(path: str, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path: str, data) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def add_user_score(user_id: int, name: str, delta: int = 1) -> int:
+    scores = load_json(SCORES_FILE, {})
+    key = str(user_id)
+    entry = scores.get(key, {"name": name, "score": 0})
+    entry["name"] = name or entry.get("name", "Oyunçu")
+    entry["score"] = int(entry.get("score", 0)) + delta
+    scores[key] = entry
+    save_json(SCORES_FILE, scores)
+    return entry["score"]
+
+
+def record_start_user(user_id: int) -> None:
+    stats = load_json(STATS_FILE, {"started_users": [], "groups": []})
+    users = set(stats.get("started_users", []))
+    users.add(user_id)
+    stats["started_users"] = list(users)
+    save_json(STATS_FILE, stats)
+
+
+def record_group_chat(chat_id: int, active: bool = True) -> None:
+    stats = load_json(STATS_FILE, {"started_users": [], "groups": []})
+    groups = set(stats.get("groups", []))
+    if active:
+        groups.add(chat_id)
+    else:
+        groups.discard(chat_id)
+    stats["groups"] = list(groups)
+    save_json(STATS_FILE, stats)
+
+
+def get_public_stats() -> dict:
+    stats = load_json(STATS_FILE, {"started_users": [], "groups": []})
+    scores = load_json(SCORES_FILE, {})
+    total_points = sum(int(v.get("score", 0)) for v in scores.values())
+    return {
+        "bot_name": "Milyonçu Bot",
+        "groups_count": len(stats.get("groups", [])),
+        "started_users_count": len(stats.get("started_users", [])),
+        "players_with_score": len(scores),
+        "total_points_earned": total_points,
+        "updated_at": int(time.time()),
+    }
+
+
+# --- Pillow ilə Milyonçu Şəkli Yaradılması ---
+def _load_font(size: int, bold: bool = False):
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str]:
+    words = text.split()
+    if not words:
+        return [""]
+    lines = []
+    current = words[0]
+    for word in words[1:]:
+        test = f"{current} {word}"
+        bbox = draw.textbbox((0, 0), test, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = test
+        else:
+            lines.append(current)
+            current = word
+    lines.append(current)
+    return lines
+
+
+def generate_question_image(q_index: int, question_data: dict, removed_options: list[str] | None = None, seconds_left: int = 30) -> io.BytesIO:
+    removed = set(removed_options or [])
+    width, height = 1080, 680
+
+    img = Image.new("RGB", (width, height), "#070b24")
+    draw = ImageDraw.Draw(img)
+
+    # Arxa fon qradiant effekti (konsentrik zolaqlar)
+    for r in range(620, 40, -28):
+        shade = max(7, min(35, 10 + (620 - r) // 25))
+        draw.ellipse(
+            (width // 2 - r, height // 2 - r, width // 2 + r, height // 2 + r),
+            outline=(shade, shade + 10, shade + 48),
+            width=2,
+        )
+
+    # Xarici qızılı çərçivə
+    draw.rounded_rectangle([24, 24, width - 24, height - 24], radius=28, outline="#eab308", width=4)
+
+    font_badge = _load_font(26, bold=True)
+    font_timer = _load_font(28, bold=True)
+    font_q = _load_font(34, bold=True)
+    font_opt = _load_font(26, bold=True)
+
+    # Üst səviyyə və Timer pill-ləri
+    level_label = f"MİLYONÇU  |  {question_data['level']}"
+    draw.rounded_rectangle([60, 52, 690, 106], radius=24, fill="#16235c", outline="#facc15", width=2)
+    draw.text((84, 63), level_label, fill="#fde047", font=font_badge)
+
+    timer_color = "#ef4444" if seconds_left <= 10 else "#22c55e"
+    draw.rounded_rectangle([770, 52, 1020, 106], radius=24, fill="#111827", outline=timer_color, width=2)
+    draw.text((802, 63), f"Vaxt: {max(0, seconds_left)}s", fill=timer_color, font=font_timer)
+
+    # Sual bloku
+    draw.rounded_rectangle([60, 132, width - 60, 315], radius=24, fill="#0f173d", outline="#38bdf8", width=3)
+    q_lines = _wrap_text(draw, question_data["question"], font_q, width - 160)[:3]
+    y_q = 156 if len(q_lines) <= 2 else 148
+    for line in q_lines:
+        bbox = draw.textbbox((0, 0), line, font=font_q)
+        w = bbox[2] - bbox[0]
+        draw.text(((width - w) // 2, y_q), line, fill="#ffffff", font=font_q)
+        y_q += 46
+
+    # 4 Variant (2x2 grid)
+    coords = [
+        (60, 345, 522, 465),
+        (558, 345, 1020, 465),
+        (60, 492, 522, 612),
+        (558, 492, 1020, 612),
+    ]
+    keys = ["A", "B", "C", "D"]
+    for idx, key in enumerate(keys):
+        x1, y1, x2, y2 = coords[idx]
+        is_removed = key in removed
+        fill_col = "#1f2937" if is_removed else "#132154"
+        border_col = "#4b5563" if is_removed else "#f59e0b"
+        text_col = "#6b7280" if is_removed else "#f8fafc"
+
+        draw.rounded_rectangle([x1, y1, x2, y2], radius=20, fill=fill_col, outline=border_col, width=2)
+        opt_text = f"{key}:  {'---' if is_removed else question_data['options'][key]}"
+        wrapped = _wrap_text(draw, opt_text, font_opt, (x2 - x1) - 36)[:2]
+        ty = y1 + (22 if len(wrapped) == 2 else 40)
+        for wline in wrapped:
+            draw.text((x1 + 22, ty), wline, fill=text_col, font=font_opt)
+            ty += 34
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+# --- Flask Veb Server + API ---
+web_app = Flask(__name__, static_folder=".")
+CORS(web_app)
 
 
 @web_app.get("/")
+def index_page():
+    if os.path.exists("index.html"):
+        return send_from_directory(".", "index.html")
+    return "Milyoncu Bot is running!", 200
+
+
 @web_app.get("/health")
 def health_check():
     return "Milyoncu Bot is running!", 200
+
+
+@web_app.get("/api/stats")
+def api_stats():
+    return jsonify(get_public_stats()), 200
 
 
 def run_web_server() -> None:
@@ -36,7 +223,7 @@ REQUIRED_PERMS = {
 
 QUESTIONS = [
     {
-        "level": "1-ci Sual — 100 AZN",
+        "level": "1-ci Sual — 1 Xal",
         "question": "Azərbaycanın paytaxtı hansı şəhərdir?",
         "options": {
             "A": "Gəncə",
@@ -48,7 +235,7 @@ QUESTIONS = [
         "fifty_fifty_remove": ["A", "D"],
     },
     {
-        "level": "2-ci Sual — 250 AZN",
+        "level": "2-ci Sual — 1 Xal",
         "question": "Bir sutkada neçə saat var?",
         "options": {
             "A": "12",
@@ -88,7 +275,7 @@ def build_group_welcome_text(missing_keys: set[str] | None = None) -> tuple[str,
         text = (
             "✅ <b>Əla! Bütün lazımi yetkilər verilib!</b>\n\n"
             f"{format_permissions_list(set())}\n\n"
-            "Artıq qrupda <b>Milyonçu</b> oyununa başlaya bilərik. Aşağıdakı düyməyə bas!"
+            "Artıq qrupda <b>Milyonçu</b> oyununa başlaya bilərik. Hər suala <b>30 saniyə</b> vaxt və <b>+1 xal</b> var!"
         )
         return text, True
 
@@ -123,11 +310,130 @@ async def get_missing_permissions(context: ContextTypes.DEFAULT_TYPE, chat_id: i
     return True, missing
 
 
+def build_question_caption(q_index: int, seconds_left: int, extra_header: str = "") -> str:
+    q = QUESTIONS[q_index]
+    header = f"{extra_header}\n\n" if extra_header else ""
+    return (
+        f"{header}🎯 <b>{html.escape(q['level'])}</b>  |  ⏱ <b>{max(0, seconds_left)}s</b>\n"
+        f"Variantı seçin və ya <b>50/50</b> jokerindən istifadə edin:"
+    )
+
+
+def build_question_keyboard(q_index: int, removed_options: list[str] | None = None, expired: bool = False) -> InlineKeyboardMarkup:
+    if expired:
+        return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Yenidən oyna", callback_data="game:start")]])
+
+    removed = set(removed_options or [])
+    option_buttons = []
+    for key in ("A", "B", "C", "D"):
+        label = "❌" if key in removed else key
+        option_buttons.append(InlineKeyboardButton(label, callback_data=f"ans:{q_index}:{key}"))
+
+    rows = [
+        option_buttons[:2],
+        option_buttons[2:],
+    ]
+    if not removed:
+        rows.append([InlineKeyboardButton("🌗 50/50 Jokeri", callback_data=f"joker:5050:{q_index}")])
+
+    return InlineKeyboardMarkup(rows)
+
+
+def cancel_active_timer(chat_data: dict) -> None:
+    task: asyncio.Task | None = chat_data.get("timer_task")
+    if task and not task.done():
+        task.cancel()
+    chat_data["timer_task"] = None
+
+
+async def question_timer_watcher(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    message_id: int,
+    round_id: int,
+    q_index: int,
+) -> None:
+    try:
+        await asyncio.sleep(QUESTION_TIME_LIMIT)
+        chat_data = context.application.chat_data.get(chat_id, {})
+        active = chat_data.get("active_question")
+        if not active or active.get("round_id") != round_id or active.get("q_index") != q_index:
+            return
+
+        chat_data["active_question"] = None
+        q = QUESTIONS[q_index]
+        timeout_text = (
+            f"⏰ <b>Vaxt bitdi (30 saniyə)!</b>\n\n"
+            f"Doğru cavab: <b>{q['correct']}) {html.escape(q['options'][q['correct']])}</b>\n"
+            "Oyun dayandı."
+        )
+        try:
+            await context.bot.edit_message_caption(
+                chat_id=chat_id,
+                message_id=message_id,
+                caption=timeout_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_question_keyboard(q_index, expired=True),
+            )
+        except Exception:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=timeout_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_question_keyboard(q_index, expired=True),
+            )
+    except asyncio.CancelledError:
+        return
+
+
+async def send_question_card(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    q_index: int,
+    extra_header: str = "",
+) -> None:
+    chat_data = context.application.chat_data.setdefault(chat_id, {})
+    cancel_active_timer(chat_data)
+
+    round_id = int(chat_data.get("round_id", 1))
+    removed = chat_data.get("removed_5050", {}).get(q_index, [])
+    deadline = time.monotonic() + QUESTION_TIME_LIMIT
+
+    chat_data["active_question"] = {
+        "round_id": round_id,
+        "q_index": q_index,
+        "deadline": deadline,
+    }
+
+    img_buffer = generate_question_image(
+        q_index=q_index,
+        question_data=QUESTIONS[q_index],
+        removed_options=removed,
+        seconds_left=QUESTION_TIME_LIMIT,
+    )
+    sent = await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=img_buffer,
+        caption=build_question_caption(q_index, QUESTION_TIME_LIMIT, extra_header=extra_header),
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_question_keyboard(q_index, removed_options=removed),
+    )
+
+    task = asyncio.create_task(
+        question_timer_watcher(context, chat_id, sent.message_id, round_id, q_index)
+    )
+    chat_data["timer_task"] = task
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     chat = update.effective_chat
     if not user or not chat:
         return
+
+    record_start_user(user.id)
+    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        record_group_chat(chat.id, active=True)
 
     safe_name = html.escape(user.first_name or "Dostum")
     bot_username = context.bot.username
@@ -135,10 +441,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if chat.type == ChatType.PRIVATE:
         text = (
             f"Salam, <b>{safe_name}</b>! 🎉\n\n"
-            "<b>Milyonçu Botuna</b> xoş gəlmisən! Sənə özəl dəvət hazırdır:\n"
-            "məni öz qrupuna əlavə et, lazımi yetkiləri ver və dostlarınla birlikdə "
-            "suallara cavab verərək zirvəyə qalx! 🏆\n\n"
-            "Başlamaq üçün aşağıdakı düyməyə toxun:"
+            "<b>Milyonçu Botuna</b> xoş gəlmisən! Hər suala <b>30 saniyə</b> vaxt verilir və "
+            "hər doğru cavab <b>+1 xal</b> qazandırır.\n\n"
+            "Ən yüksək xallara baxmaq üçün: /top\n"
+            "Başlamaq üçün botu qrupa əlavə et:"
         )
         add_url = f"https://t.me/{bot_username}?startgroup=true" if bot_username else None
         keyboard = InlineKeyboardMarkup(
@@ -160,6 +466,34 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
 
 
+async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+
+    scores = load_json(SCORES_FILE, {})
+    if not scores:
+        await update.message.reply_text("🏆 Hələ heç kimin xalı yoxdur. Oyuna başla və ilk xalı sən qazan!")
+        return
+
+    ranked = sorted(scores.values(), key=lambda x: int(x.get("score", 0)), reverse=True)[:10]
+    lines = ["🏆 <b>Ümumi Liderlər Cədvəli (/top)</b>\n"]
+
+    for idx, item in enumerate(ranked, start=1):
+        name = html.escape(str(item.get("name", "Oyunçu")))
+        pts = int(item.get("score", 0))
+        if idx == 1:
+            prefix = "🥇"
+        elif idx == 2:
+            prefix = "🥈"
+        elif idx == 3:
+            prefix = "🥉"
+        else:
+            prefix = f"{idx}."
+        lines.append(f"{prefix} <b>{name}</b> — <b>{pts}</b> xal")
+
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
 async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     my_chat_member = update.my_chat_member
     if not my_chat_member:
@@ -176,6 +510,7 @@ async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TY
     is_in_chat = new_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.RESTRICTED)
 
     if not was_in_chat and is_in_chat:
+        record_group_chat(chat.id, active=True)
         text, ready = build_group_welcome_text(None)
         await context.bot.send_message(
             chat_id=chat.id,
@@ -183,39 +518,8 @@ async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TY
             parse_mode=ParseMode.HTML,
             reply_markup=build_group_status_keyboard(ready),
         )
-
-
-def render_question_message(q_index: int, removed_options: list[str] | None = None) -> tuple[str, InlineKeyboardMarkup]:
-    removed = set(removed_options or [])
-    q = QUESTIONS[q_index]
-
-    lines = [
-        f"🎯 <b>{html.escape(q['level'])}</b>",
-        "",
-        f"<b>{html.escape(q['question'])}</b>",
-        "",
-    ]
-    for key in ("A", "B", "C", "D"):
-        if key in removed:
-            lines.append(f"▪️ <s>{key}) {html.escape(q['options'][key])}</s>")
-        else:
-            lines.append(f"▪️ <b>{key})</b> {html.escape(q['options'][key])}")
-
-    option_buttons = []
-    for key in ("A", "B", "C", "D"):
-        label = "❌" if key in removed else key
-        option_buttons.append(
-            InlineKeyboardButton(label, callback_data=f"ans:{q_index}:{key}")
-        )
-
-    rows = [
-        option_buttons[:2],
-        option_buttons[2:],
-    ]
-    if not removed:
-        rows.append([InlineKeyboardButton("🌗 50/50 Jokeri", callback_data=f"joker:5050:{q_index}")])
-
-    return "\n".join(lines), InlineKeyboardMarkup(rows)
+    elif was_in_chat and not is_in_chat:
+        record_group_chat(chat.id, active=False)
 
 
 async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -225,6 +529,7 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     data = query.data
     chat_id = query.message.chat.id
+    chat_data = context.application.chat_data.setdefault(chat_id, {})
 
     if data == "perms:check":
         is_admin, missing = await get_missing_permissions(context, chat_id)
@@ -255,60 +560,89 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             )
             return
 
-        context.chat_data["removed_5050"] = {}
-        q_text, q_markup = render_question_message(0)
-        await query.answer("Oyun başladı! Uğurlar!")
-        await query.edit_message_text(
-            text=q_text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=q_markup,
-        )
+        cancel_active_timer(chat_data)
+        chat_data["round_id"] = int(chat_data.get("round_id", 0)) + 1
+        chat_data["removed_5050"] = {}
+
+        await query.answer("Oyun başladı! Hər suala 30 saniyə vaxt var!")
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+
+        await send_question_card(context, chat_id, q_index=0)
         return
 
     if data.startswith("joker:5050:"):
         q_index = int(data.split(":")[2])
-        removed_map: dict[int, list[str]] = context.chat_data.setdefault("removed_5050", {})
+        active = chat_data.get("active_question")
+        if not active or active.get("q_index") != q_index or time.monotonic() > active.get("deadline", 0):
+            await query.answer("Bu sualın vaxtı bitib və ya artıq bağlanıb.", show_alert=True)
+            return
+
+        removed_map: dict[int, list[str]] = chat_data.setdefault("removed_5050", {})
         if q_index in removed_map:
             await query.answer("Bu sualda 50/50 artıq istifadə olunub.", show_alert=True)
             return
 
         removed = QUESTIONS[q_index]["fifty_fifty_remove"]
         removed_map[q_index] = removed
-        q_text, q_markup = render_question_message(q_index, removed_options=removed)
-        await query.answer("50/50 jokeri aktivləşdi! İki səhv variant silindi.")
-        await query.edit_message_text(
-            text=q_text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=q_markup,
+        seconds_left = max(1, int(active["deadline"] - time.monotonic()))
+
+        new_img = generate_question_image(
+            q_index=q_index,
+            question_data=QUESTIONS[q_index],
+            removed_options=removed,
+            seconds_left=seconds_left,
+        )
+        from telegram import InputMediaPhoto
+        await query.answer("50/50 jokeri aktivləşdi!")
+        await query.edit_message_media(
+            media=InputMediaPhoto(
+                media=new_img,
+                caption=build_question_caption(q_index, seconds_left),
+                parse_mode=ParseMode.HTML,
+            ),
+            reply_markup=build_question_keyboard(q_index, removed_options=removed),
         )
         return
 
     if data.startswith("ans:"):
         _, q_idx_str, chosen = data.split(":")
         q_index = int(q_idx_str)
-        q = QUESTIONS[q_index]
-        player = html.escape(query.from_user.first_name or "Oyunçu")
+        active = chat_data.get("active_question")
 
-        removed = context.chat_data.get("removed_5050", {}).get(q_index, [])
+        if not active or active.get("q_index") != q_index or time.monotonic() > active.get("deadline", 0):
+            await query.answer("Vaxt bitib (30s) və ya bu sual artıq cavablanıb!", show_alert=True)
+            return
+
+        removed = chat_data.get("removed_5050", {}).get(q_index, [])
         if chosen in removed:
             await query.answer("Bu variant 50/50 ilə ləğv edilib!", show_alert=True)
             return
 
+        cancel_active_timer(chat_data)
+        chat_data["active_question"] = None
+
+        q = QUESTIONS[q_index]
+        raw_name = query.from_user.first_name or "Oyunçu"
+        player = html.escape(raw_name)
+
         if chosen == q["correct"]:
-            await query.answer("Doğru cavab! ✅")
+            new_total = add_user_score(query.from_user.id, raw_name, delta=1)
+            await query.answer("Doğru cavab! +1 xal ✅")
+
             next_index = q_index + 1
+            header = f"✅ <b>{player}</b> doğru cavab verdi (<b>{chosen}</b>) ve <b>+1 xal</b> qazandı (Cəmi: <b>{new_total}</b>)!"
             if next_index < len(QUESTIONS):
-                next_text, next_markup = render_question_message(next_index)
-                await query.edit_message_text(
-                    text=f"✅ <b>{player}</b> doğru cavab verdi (<b>{chosen}</b>)!\n\n{next_text}",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=next_markup,
-                )
+                await send_question_card(context, chat_id, q_index=next_index, extra_header=header)
             else:
-                await query.edit_message_text(
+                await context.bot.send_message(
+                    chat_id=chat_id,
                     text=(
-                        f"🏆 <b>Təbriklər, {player}!</b>\n\n"
-                        "Bütün sualları düzgün cavablandırdın və mərhələni tamamladın!"
+                        f"{header}\n\n"
+                        f"🏆 <b>Təbriklər, {player}!</b> Bütün sualları düzgün cavablandırdın!\n"
+                        "Sıralamaya baxmaq üçün <b>/top</b> yaz."
                     ),
                     parse_mode=ParseMode.HTML,
                     reply_markup=InlineKeyboardMarkup(
@@ -317,11 +651,12 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 )
         else:
             await query.answer("Səhv cavab! ❌")
-            await query.edit_message_text(
+            await context.bot.send_message(
+                chat_id=chat_id,
                 text=(
                     f"❌ <b>Səhv cavab!</b>\n\n"
                     f"<b>{player}</b> <b>{chosen}</b> variantını seçdi, amma doğru cavab <b>{q['correct']}</b> idi.\n"
-                    "Oyun başa çatdı."
+                    "Oyun başa çatdı. Sıralama üçün: <b>/top</b>"
                 ),
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup(
@@ -335,16 +670,15 @@ def main() -> None:
     if not token:
         raise RuntimeError("BOT_TOKEN mühit dəyişəni tapılmadı!")
 
-    # HTTP serveri arxa planda işə salırıq ki, Render Web Service portu dinlədiyini görsün
     threading.Thread(target=run_web_server, daemon=True).start()
 
     app = Application.builder().token(token).build()
-
     app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("top", top_command))
     app.add_handler(ChatMemberHandler(on_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(on_callback_query))
 
-    print("Milyonçu botu və HTTP server işə düşdü...")
+    print("Milyonçu botu (şəkilli + 30s timer + xal + /top + statistika API) işə düşdü...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
