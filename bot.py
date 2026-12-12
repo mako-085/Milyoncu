@@ -1,5 +1,7 @@
 import html
 import os
+import threading
+from flask import Flask
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.ext import (
@@ -10,7 +12,22 @@ from telegram.ext import (
     ContextTypes,
 )
 
-# Lazım olan əsas yetkilər
+# --- Sadə HTTP Server (Render Web Service üçün) ---
+web_app = Flask(__name__)
+
+
+@web_app.get("/")
+@web_app.get("/health")
+def health_check():
+    return "Milyoncu Bot is running!", 200
+
+
+def run_web_server() -> None:
+    port = int(os.environ.get("PORT", 10000))
+    web_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
+
+# --- Bot Məntiqi ---
 REQUIRED_PERMS = {
     "can_delete_messages": "Mesajları silmək",
     "can_pin_messages": "Mesajları sabitləmək",
@@ -318,13 +335,16 @@ def main() -> None:
     if not token:
         raise RuntimeError("BOT_TOKEN mühit dəyişəni tapılmadı!")
 
+    # HTTP serveri arxa planda işə salırıq ki, Render Web Service portu dinlədiyini görsün
+    threading.Thread(target=run_web_server, daemon=True).start()
+
     app = Application.builder().token(token).build()
 
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(ChatMemberHandler(on_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(on_callback_query))
 
-    print("Milyonçu botu işə düşdü...")
+    print("Milyonçu botu və HTTP server işə düşdü...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
