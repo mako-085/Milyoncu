@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Milyonçu Bot — Canlı Statistika</title>
+  <style>
+    :root {
+      --bg: #050816;
+      --card: rgba(15, 23, 58, 0.85);
+      --border: rgba(250, 204, 21, 0.25);
+      --gold: #facc15;
+      --cyan: #38bdf8;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+
+    body {
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 20% 15%, rgba(56, 189, 248, 0.16), transparent 40%),
+        radial-gradient(circle at 80% 25%, rgba(250, 204, 21, 0.14), transparent 45%),
+        var(--bg);
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 860px;
+      background: var(--card);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 32px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 28px;
+    }
+
+    .title-group h1 {
+      font-size: 1.8rem;
+      color: var(--gold);
+      letter-spacing: 0.4px;
+    }
+
+    .title-group p {
+      color: var(--muted);
+      font-size: 0.95rem;
+      margin-top: 4px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: rgba(34, 197, 94, 0.14);
+      border: 1px solid rgba(34, 197, 94, 0.4);
+      color: #4ade80;
+      font-size: 0.88rem;
+      font-weight: 600;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #22c55e;
+      box-shadow: 0 0 10px #22c55e;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 18px;
+    }
+
+    .stat-card {
+      background: rgba(9, 14, 38, 0.9);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 18px;
+      padding: 22px;
+      transition: transform 0.2s ease, border-color 0.2s ease;
+    }
+
+    .stat-card:hover {
+      transform: translateY(-3px);
+      border-color: var(--gold);
+    }
+
+    .stat-label {
+      color: var(--muted);
+      font-size: 0.9rem;
+      margin-bottom: 10px;
+    }
+
+    .stat-value {
+      font-size: 2.1rem;
+      font-weight: 800;
+      color: var(--cyan);
+    }
+
+    .stat-card.gold .stat-value {
+      color: var(--gold);
+    }
+
+    .footer {
+      margin-top: 24px;
+      padding-top: 16px;
+      border-top: 1px solid rgba(148, 163, 184, 0.15);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+
+    button {
+      background: linear-gradient(135deg, #facc15, #f59e0b);
+      color: #090d16;
+      border: none;
+      border-radius: 10px;
+      padding: 9px 16px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    button:hover {
+      filter: brightness(1.06);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="title-group">
+        <h1>👑 Milyonçu Bot Statistikası</h1>
+        <p>Qruplar, start verən istifadəçilər və ümumi oyun aktivliyi</p>
+      </div>
+      <div class="status-pill">
+        <span class="dot"></span>
+        <span id="botStatus">Aktiv</span>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="stat-card">
+        <div class="stat-label">👥 Aktiv Qruplar</div>
+        <div class="stat-value" id="groupsCount">-</div>
+      </div>
+
+      <div class="stat-card gold">
+        <div class="stat-label">🚀 Start Verənlər</div>
+        <div class="stat-value" id="startedCount">-</div>
+      </div>
+
+      <div class="stat-card">
+        <div class="stat-label">🏅 Xal Qazanan Oyunçular</div>
+        <div class="stat-value" id="playersCount">-</div>
+      </div>
+
+      <div class="stat-card gold">
+        <div class="stat-label">⭐ Ümumi Toplanan Xal</div>
+        <div class="stat-value" id="pointsCount">-</div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span id="updatedText">Yenilənir...</span>
+      <button onclick="loadStats()">🔄 İndi yenilə</button>
+    </div>
+  </div>
+
+  <script>
+    // Əgər saytı Render-dəki botla eyni domenə yükləsəniz boş buraxa bilərsiniz: ""
+    // Kənar saytdan çəkmək istəsəniz: "https://sizin-bot.onrender.com"
+    const BASE_URL = "";
+
+    async function loadStats() {
+      try {
+        const res = await fetch(`${BASE_URL}/api/stats`, { cache: "no-store" });
+        if (!res.ok) throw new Error("API cavab vermədi");
+        const data = await res.json();
+
+        document.getElementById("groupsCount").textContent = data.groups_count ?? 0;
+        document.getElementById("startedCount").textContent = data.started_users_count ?? 0;
+        document.getElementById("playersCount").textContent = data.players_with_score ?? 0;
+        document.getElementById("pointsCount").textContent = data.total_points_earned ?? 0;
+
+        const now = new Date();
+        document.getElementById("updatedText").textContent =
+          `Son yenilənmə: ${now.toLocaleTimeString("az-AZ")}`;
+      } catch (err) {
+        document.getElementById("updatedText").textContent =
+          "Statistika alınarkən xəta baş verdi (API yoxlanılır).";
+      }
+    }
+
+    loadStats();
+    setInterval(loadStats, 15000);
+  </script>
+</body>
+</html>
